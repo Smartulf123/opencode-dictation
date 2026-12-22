@@ -46,7 +46,8 @@ async function waitPrompt(d: Driver, pattern: RegExp, timeoutMs = 30000) {
 }
 
 async function open(): Promise<Driver> {
-  const d = await launch(join(root, 'playground'), { OPENCODE_DICTATION_WAV: clip })
+  // Hands-free stays out of this test, whatever your own setting is.
+  const d = await launch(join(root, 'playground'), { OPENCODE_DICTATION_WAV: clip, OPENCODE_DICTATION_NO_AUTOSTART: '1' })
   await d.waitFor(/Ask anything|What's new/, 30000)
   await Bun.sleep(1500)
   if (d.text().includes("What's new")) {
@@ -99,10 +100,12 @@ try {
   // 3. Esc cancels: nothing more is typed.
   d.write('\x15') // ctrl+u clears the line before the cursor
   await Bun.sleep(300)
-  for (let i = 0; i < 3 && promptText(d) !== ''; i++) {
+  // An empty prompt shows its placeholder; keep clearing until it does.
+  for (let i = 0; i < 12 && !/^Ask anything/.test(promptText(d)); i++) {
     d.write('\x15')
     await Bun.sleep(300)
   }
+  check(/^Ask anything/.test(promptText(d)), `the prompt was cleared for the next test (it reads "${promptText(d)}")`)
   d.write('\x1bv') // alt+v
   await d.waitFor('●', 15000)
   check(true, 'alt+v starts listening')

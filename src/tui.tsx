@@ -8,7 +8,25 @@ import { Show } from 'solid-js'
 import { Plugin } from '@opencode/plugin/tui'
 import { MicrophoneSource, WavFileSource, listMicrophones, type AudioSource } from './core/audio'
 import { createEngine, type Engine } from './core/engine'
-import { MODEL_NAMES, MODEL_SIZE_MB, ensureModel, isModelName, isModelReady, type ModelName } from './core/models'
+import { HandsFree, Quiet, voiceCommand, type Ending, type HandsFreeState } from './core/handsfree'
+import { holdLock, releaseLock } from './core/lock'
+import { NeuralSpeaker } from './core/neural-speaker'
+import { SystemSpeaker, WavPlayer, chimeSamples, type Speaker } from './core/speaker'
+import { VOICES, ensureVoice, isVoiceName, isVoiceReady, type VoiceName } from './core/voices'
+import { showPopup } from './core/popup'
+import { speechText, summarize } from './core/summary'
+import { DEFAULT_PHRASE, createWakeWord, displayPhrase, type WakeWord } from './core/wake'
+import {
+  MODEL_NAMES,
+  MODEL_SIZE_MB,
+  WAKE_SIZE_MB,
+  ensureModel,
+  ensureWakeModel,
+  isModelName,
+  isModelReady,
+  isWakeReady,
+  type ModelName,
+} from './core/models'
 import { DictationSession, type SessionState } from './core/session'
 import { InlineDraft, type Editor } from './core/inline'
 import { levelBar } from './core/text'
@@ -25,9 +43,20 @@ type Live = {
   draft: string
   /** Finished phrases are still being turned into text. */
   busy: boolean
+  handsFree: HandsFreeState
+  /** Keeps the mic's width for a moment after a click, so nothing slides under the mouse. */
+  holdWidth: number
 }
 
-type Settings = { model: string; device: string; uses: number }
+type Settings = {
+  model: string
+  device: string
+  uses: number
+  voice: string
+  popups: boolean
+  /** Hands-free, remembered across sessions: '' until the user has been asked. */
+  handsFree: '' | 'on' | 'off'
+}
 
 /** The stop-and-send hint shows during the first few dictations, then the footer stays short. */
 const HINT_USES = 3
@@ -49,17 +78,29 @@ export default Plugin.define({
     const testWav: string = options.testWav || process.env.OPENCODE_DICTATION_WAV || ''
 
     const [settings, setSettings] = context.storage.store<Settings>('settings', {
-      initial: { model: isModelName(options.model) ? options.model : 'base', device: '', uses: 0 },
+      initial: { model: isModelName(options.model) ? options.model : 'base', device: '', uses: 0, voice: isVoiceName(options.voice) ? options.voice : '', popups: options.popups !== false, handsFree: '' },
     })
     const [live, setLive] = context.storage.memory<Live>('live', {
-      initial: { state: 'idle', peak: 0, speaking: false, note: '', draft: '', busy: false },
+      initial: { state: 'idle', peak: 0, speaking: false, note: '', draft: '', busy: false, handsFree: 'off', holdWidth: 0 },
     })
     setLive(d => {
       d.state = 'idle'
       d.note = ''
       d.draft = ''
       d.busy = false
+      d.handsFree = 'off'
     })
+
+    // Hands-free settings: the wake phrase, how long a silence sends the
+    // prompt, and whether replies are read out.
+    const wakePhrase: string = typeof options.wakePhrase === 'string' ? options.wakePhrase : DEFAULT_PHRASE
+    const wakeLabel = displayPhrase(wakePhrase)
+    const sendAfterMs = (typeof options.pause === 'number' ? options.pause : 3) * 1000
+    const speakReplies = options.speak !== false
+    // After a reply is read out, how long to listen for a follow-up without
+    // the wake word (0 turns it off).
+    const followUpMs = (typeof options.followUp === 'number' ? options.followUp : 8) * 1000
+    const chimePlayer = new WavPlayer()
 
     const toast = (message: string, variant: 'info' | 'success' | 'warning' | 'error' = 'info') =>
       context.ui.toast.show({ title: 'Dictation', message, variant })
@@ -98,9 +139,49 @@ export default Plugin.define({
     let target: Editor | undefined
     let inline: InlineDraft | undefined
     let held = ''
-    const focusedEditor = () => context.renderer.currentFocusedEditor as unknown as Editor | null
+    // The prompt last seen focused: a click on the mic must not take the
+    // keyboard away from it.
+    let lastEditor: (Editor & { focus?: () => void }) | undefined
+    const focusedEditor = () => {
+      const editor = context.renderer.currentFocusedEditor as unknown as Editor | null
+      if (editor) lastEditor = editor
+      return editor
+    }
+
+    // While a dictation was started by the wake word.
+    let quiet: Quiet | undefined
+    let ticker: ReturnType<typeof setInterval> | undefined
+    let startedEmpty = false
+
+    const endHandsFree = async (ending: Ending) => {
+      clearInterval(ticker)
+      quiet = undefined
+      if (ending === 'send') {
+        // Saying "send it" or going quiet always sends, whatever Enter does.
+        await stop()
+        context.keymap.dispatch('prompt.submit')
+      } else if (ending === 'cancel') {
+        await session.cancel()
+        if (startedEmpty && target && !target.isDestroyed && focusedEditor() === target && target.plainText) {
+          context.keymap.dispatch('prompt.clear')
+        }
+      }
+    }
 
     const write = (phrase: string) => {
+      if (quiet) {
+        const command = voiceCommand(phrase)
+        quiet.phrase()
+        if (command.ending) {
+          // Not from inside the transcription chain, which stopping waits for.
+          setTimeout(() => void endHandsFree(command.ending), 0)
+        }
+        phrase = command.text
+        if (!phrase) {
+          inline?.clear()
+          return
+        }
+      }
       const editor = target && !target.isDestroyed ? target : null
       if (editor && focusedEditor() === editor) {
         if (held) {
@@ -124,6 +205,13 @@ export default Plugin.define({
       onPhrase: write,
       onState: state =>
         setLive(d => {
+          if (state === 'idle') {
+            setTimeout(refocus, 0)
+            clearInterval(ticker)
+            quiet = undefined
+            handsFree.pause(false)
+            handsFree.dictationDone()
+          }
           d.state = state
           if (state !== 'starting') {
             d.note = ''
@@ -157,6 +245,9 @@ export default Plugin.define({
         }),
       onLevel: (peak, speaking) =>
         setLive(d => {
+          if (speaking) {
+            quiet?.sound()
+          }
           // Smooth the meter so it reads as a level, not flicker.
           d.peak = Math.max(peak * 3, d.peak * 0.8)
           d.speaking = speaking
@@ -167,19 +258,28 @@ export default Plugin.define({
     const source = (): AudioSource =>
       testWav ? WavFileSource.fromFile(testWav) : new MicrophoneSource(settings.device)
 
-    const start = async () => {
-      target = focusedEditor() ?? undefined
+    const start = async (from?: AudioSource) => {
+      if (session.state !== 'idle') {
+        return
+      }
+      if (!from) {
+        // A dictation by hand has its own microphone: don't listen twice.
+        handsFree.pause(true)
+      }
+      target = focusedEditor() ?? (lastEditor && !lastEditor.isDestroyed ? lastEditor : undefined)
       inline = undefined
       held = ''
       showHint = settings.uses < HINT_USES
       try {
-        await session.start(source(), engineFor(model()))
-        if (session.state === 'listening') {
+        await session.start(from ?? source(), engineFor(model()))
+        if ((session.state as SessionState) === 'listening') {
           void setSettings(d => {
             d.uses = (d.uses ?? 0) + 1
           })
         }
       } catch (error) {
+        handsFree.pause(false)
+        handsFree.dictationDone()
         toast(`Could not start dictation: ${errorText(error)}`, 'error')
       }
     }
@@ -193,6 +293,42 @@ export default Plugin.define({
     }
 
     let showHint = true
+
+    let micBox: { width: number } | undefined
+    let releaseHold: ReturnType<typeof setTimeout> | undefined
+
+    /** The mic in the prompt bar: toggle, and keep typing going to the prompt. */
+    const clickMic = (event?: { preventDefault?: () => void; stopPropagation?: () => void }) => {
+      event?.preventDefault?.()
+      event?.stopPropagation?.()
+      // Starting or stopping changes the mic's text and width at once. Without
+      // this, the release of the same click lands on the footer item next to
+      // it (agents, commands) and opens that menu.
+      const width = micBox?.width ?? 0
+      setLive(d => {
+        d.holdWidth = width
+      })
+      clearTimeout(releaseHold)
+      releaseHold = setTimeout(
+        () =>
+          setLive(d => {
+            d.holdWidth = 0
+          }),
+        600,
+      )
+      const editor = (focusedEditor() ?? lastEditor) as (Editor & { focus?: () => void }) | undefined
+      toggle()
+      // The release of the click can blur the prompt; give it back after.
+      setTimeout(refocus, 150)
+    }
+
+    /** Puts the keyboard back in the prompt if nothing else has it (no dialog open). */
+    const refocus = () => {
+      const editor = lastEditor as (Editor & { focus?: () => void }) | undefined
+      if (!context.renderer.currentFocusedEditor && editor && !editor.isDestroyed && context.keymap.mode.current() === 'base') {
+        editor.focus?.()
+      }
+    }
 
     const toggle = () => {
       if (session.state === 'idle') {
@@ -211,6 +347,233 @@ export default Plugin.define({
 
     const isActive = () => live.state !== 'idle'
 
+    // The voice replies are read with: chosen in /dictate-voice (or the first
+    // time hands-free is turned on). The system voice is the fallback.
+    const systemVoice = new SystemSpeaker(typeof options.rate === 'number' ? options.rate : 1)
+    let neural: { name: VoiceName; speaker: NeuralSpeaker } | undefined
+    const voice = (): VoiceName => (settings.voice === 'system' ? 'system' : 'kokoro')
+    const neuralFor = (name: VoiceName) => {
+      if (name === 'system') return undefined
+      if (neural?.name !== name) {
+        neural?.speaker.dispose()
+        neural = { name, speaker: new NeuralSpeaker(() => ensureVoice()) }
+      }
+      return neural.speaker
+    }
+    /** Loads (and if needed downloads) the chosen voice ahead of the first reply. */
+    const prepareVoice = async () => {
+      const name = voice()
+      const speaker = neuralFor(name)
+      if (!speaker) return
+      const info = VOICES.find(v => v.name === name)!
+      if (!isVoiceReady(name)) {
+        toast(`Downloading the ${info.title} voice (about ${info.sizeMb} MB), once.`)
+      }
+      try {
+        await speaker.load()
+      } catch (error) {
+        toast(`Could not load the ${info.title} voice, using the system voice: ${errorText(error)}`, 'warning')
+      }
+    }
+    const replyVoice: Speaker = {
+      async speak(text) {
+        const speaker = neuralFor(voice())
+        if (speaker) {
+          try {
+            return await speaker.speak(text)
+          } catch {
+            // Fall through to the voice that always works.
+          }
+        }
+        return systemVoice.speak(text)
+      },
+      stop() {
+        neural?.speaker.stop()
+        systemVoice.stop()
+      },
+    }
+    const chooseVoice = async (): Promise<boolean> => {
+      const picked = await context.ui.dialog.select<VoiceName>({
+        title: 'Voice for reading replies',
+        current: isVoiceName(settings.voice) ? settings.voice : undefined,
+        options: VOICES.map(v => ({
+          title: v.title,
+          value: v.name,
+          description: v.description,
+          footer: v.sizeMb === 0 || isVoiceReady(v.name) ? 'ready' : `${v.sizeMb} MB download`,
+        })),
+      })
+      if (!picked) return false
+      await setSettings(d => {
+        d.voice = picked
+      })
+      toast(`Voice: ${VOICES.find(v => v.name === picked)!.title}`, 'success')
+      if (handsFree.isOn) void prepareVoice()
+      return true
+    }
+
+    const handsFree = new HandsFree(
+      {
+        onWake: async (from, reason) => {
+          const editor = focusedEditor()
+          startedEmpty = !editor?.plainText
+          if (reason === 'followup') {
+            // A short sound says "your turn"; listening starts once it has played.
+            await chimePlayer.play(chimeSamples(24000), 24000).catch(() => {})
+          }
+          quiet = new Quiet(sendAfterMs, reason === 'followup' ? followUpMs : 8000)
+          ticker = setInterval(() => {
+            if (live.busy || live.draft) {
+              quiet?.sound()
+            }
+            const ending = quiet?.check()
+            if (ending) {
+              void endHandsFree(ending)
+            }
+          }, 250)
+          void start(from)
+        },
+        onState: state =>
+          setLive(d => {
+            d.handsFree = state
+          }),
+        onError: error => toast(`Could not speak: ${errorText(error)}`, 'error'),
+      },
+      replyVoice,
+    )
+
+    let wakeWord: Promise<WakeWord> | undefined
+    let turningOn = false
+    /** Turns hands-free on or off; the choice is remembered for every session after. */
+    const toggleHandsFree = async (turnOn = !handsFree.isOn, remember = true) => {
+      if (remember) {
+        await setSettings(d => {
+          d.handsFree = turnOn ? 'on' : 'off'
+        })
+      }
+      if (!turnOn) {
+        if (handsFree.isOn) {
+          await handsFree.stop()
+          releaseLock()
+          toast('Hands-free is off')
+        }
+        return
+      }
+      if (handsFree.isOn) {
+        return
+      }
+      if (turningOn) {
+        return
+      }
+      turningOn = true
+      try {
+        if (!isWakeReady()) {
+          toast(`Downloading the wake word model (about ${WAKE_SIZE_MB} MB), once.`)
+        }
+        wakeWord ??= ensureWakeModel().then(files =>
+          createWakeWord(files, {
+            phrase: wakePhrase,
+            threshold: typeof options.threshold === 'number' ? options.threshold : undefined,
+          }),
+        )
+        // Load the speech model now, so the first "hey" is answered at once.
+        void engineFor(model()).catch(() => {})
+        if (speakReplies) void prepareVoice()
+        await handsFree.start(source(), await wakeWord)
+        holdLock()
+        // When it comes back on by itself, the prompt bar says so; no toast.
+        if (remember) toast(`Hands-free is on. Say "${wakeLabel}".`, 'success')
+      } catch (error) {
+        wakeWord = undefined
+        toast(`Could not start hands-free: ${errorText(error)}`, 'error')
+      } finally {
+        turningOn = false
+      }
+    }
+
+    // Reading out what happened, for the sessions open in this terminal.
+    const isMine = (sessionID: string) => {
+      if (context.data.session.root(sessionID) !== sessionID) {
+        return false
+      }
+      const route = context.ui.router.current()
+      return (
+        (route.type === 'session' && route.sessionID === sessionID) ||
+        context.ui.tabs.list().some(tab => tab.sessionID === sessionID)
+      )
+    }
+    const announce = (sessionID: string, title: string, text: () => Promise<string> | string, followUp = false) => {
+      const speak = handsFree.isOn && speakReplies
+      followUp = followUp && followUpMs > 0
+      const popup = settings.popups !== false
+      if ((!speak && !popup) || !isMine(sessionID)) {
+        return
+      }
+      void Promise.resolve(text()).then(reply => {
+        if (popup) {
+          // The pop-up gets the first sentence; the voice reads the whole reply.
+          const short = summarize(reply) || reply
+          const session = context.data.session.get(sessionID)?.title
+          void showPopup(title, session && !/^new session/i.test(session) ? `${session}: ${short}` : short)
+        }
+        if (speak) {
+          // After a finished reply, listen for an answer without the wake word.
+          void handsFree.say(speechText(reply) || 'Done.', followUp)
+        }
+      })
+    }
+    const lastReply = async (sessionID: string) => {
+      await context.data.session.message.sync(sessionID)
+      const messages = context.data.session.message.list(sessionID)
+      for (let i = messages.length - 1; i >= 0; i--) {
+        const message = messages[i]!
+        if (message.type !== 'assistant') {
+          continue
+        }
+        const reply = message.content.flatMap(part => (part.type === 'text' ? [part.text] : [])).join('\n')
+        if (reply.trim()) {
+          return reply
+        }
+      }
+      return 'Done.'
+    }
+    const unsubscribe = [
+      context.data.on('session.execution.succeeded', event =>
+        announce(event.data.sessionID, 'OpenCode is done', () => lastReply(event.data.sessionID), true),
+      ),
+      context.data.on('session.execution.failed', event =>
+        announce(event.data.sessionID, 'OpenCode stopped', () => 'OpenCode stopped with an error.'),
+      ),
+      context.data.on('permission.asked', event =>
+        announce(event.data.sessionID, 'OpenCode needs you', () => 'OpenCode needs your permission.'),
+      ),
+    ]
+    // Hands-free comes back on by itself in every session once turned on. A
+    // new user is asked once rather than having the microphone switched on
+    // unasked. With several OpenCode windows open, only the first listens.
+    const autoStart = async () => {
+      if (process.env.OPENCODE_DICTATION_NO_AUTOSTART) return
+      let wanted = options.handsfree === true || settings.handsFree === 'on'
+      if (!wanted && settings.handsFree === '' && options.handsfree !== false) {
+        const yes = await context.ui.dialog.confirm({
+          title: 'Hands-free voice',
+          message: `Turn on hands-free? Say "${wakeLabel}" to talk to OpenCode; replies are read out, and you can answer straight after without the wake phrase. Turn it off any time with /handsfree.`,
+          label: { confirm: 'Turn on', cancel: 'Not now' },
+        })
+        await setSettings(d => {
+          d.handsFree = yes ? 'on' : 'off'
+        })
+        wanted = yes === true
+      }
+      if (!wanted) return
+      if (!holdLock({ onlyIfFree: true })) {
+        toast('Hands-free is already on in another OpenCode window. Type /handsfree here to move it.')
+        return
+      }
+      await toggleHandsFree(true, false)
+    }
+    setTimeout(() => void autoStart(), 800)
+
     context.keymap.layer(() => ({
       mode: 'global',
       commands: [
@@ -223,6 +586,42 @@ export default Plugin.define({
           slash: { name: 'dictate' },
           bind: key,
           run: toggle,
+        },
+        {
+          id: 'dictation.handsfree',
+          title: 'Dictation: hands-free on or off',
+          description: `Say "${wakeLabel}" to dictate; replies are read out`,
+          group: 'Dictation',
+          palette: true,
+          slash: { name: 'handsfree' },
+          run: () => {
+            void toggleHandsFree(!handsFree.isOn)
+          },
+        },
+        {
+          id: 'dictation.voice',
+          title: 'Dictation: choose the voice for replies',
+          group: 'Dictation',
+          palette: true,
+          slash: { name: 'dictate-voice' },
+          run: () => {
+            void chooseVoice()
+          },
+        },
+        {
+          id: 'dictation.popups',
+          title: 'Dictation: pop-ups when OpenCode is done, on or off',
+          group: 'Dictation',
+          palette: true,
+          slash: { name: 'dictate-popups' },
+          run: async () => {
+            const on = settings.popups === false
+            await setSettings(d => {
+              d.popups = on
+            })
+            toast(on ? 'Pop-ups are on: you get one when OpenCode is done.' : 'Pop-ups are off.', 'success')
+            if (on) void showPopup('OpenCode', 'Pop-ups are on. This is what they look like.')
+          },
         },
         {
           id: 'dictation.model',
@@ -319,15 +718,36 @@ export default Plugin.define({
       return live.state === 'finishing' ? 'finishing' : 'listening'
     }
 
+    // Esc cuts off a reply being read out.
+    context.keymap.layer(() => ({
+      mode: 'global',
+      priority: 100,
+      enabled: () => live.handsFree === 'speaking',
+      commands: [{ title: 'Dictation: stop reading', group: 'Dictation', bind: 'escape', run: () => handsFree.hush() }],
+    }))
+
     context.ui.slot({
       append: 'prompt.footer.status',
       render: () => (
-        <box flexDirection="row" flexShrink={0} onMouseUp={toggle}>
+        <box
+          ref={(el: { width: number }) => (micBox = el)}
+          flexDirection="row"
+          flexShrink={0}
+          minWidth={live.holdWidth || undefined}
+          onMouseDown={clickMic}
+        >
           <Show
             when={isActive()}
             fallback={
               <text fg={context.theme.text.muted}>
-                🎙 <span style={{ fg: context.theme.text.faint }}>{key}</span>
+                🎙{' '}
+                <span style={{ fg: context.theme.text.faint }}>
+                  {live.handsFree === 'waiting'
+                    ? `say “${wakeLabel}”`
+                    : live.handsFree === 'speaking'
+                      ? 'speaking, esc to stop'
+                      : key}
+                </span>
               </text>
             }
           >
@@ -351,6 +771,12 @@ export default Plugin.define({
     })
 
     return async () => {
+      unsubscribe.forEach(stop => stop())
+      clearInterval(ticker)
+      await handsFree.stop()
+      releaseLock()
+      chimePlayer.dispose()
+      neural?.speaker.dispose()
       await session.cancel()
     }
   },

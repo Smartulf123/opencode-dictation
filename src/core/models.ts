@@ -1,6 +1,7 @@
 // Speech models: which ones exist, where they live on disk, and how to fetch
 // them. Models are downloaded once, on first use, into a cache folder that is
 // shared by every OpenCode project on the machine.
+import { spawnSync } from 'node:child_process'
 import { createWriteStream, existsSync, mkdirSync, renameSync, rmSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
@@ -101,4 +102,86 @@ export async function ensureModel(
   }
   onProgress(total, total)
   return modelFiles(model, root)
+}
+
+const WAKE_NAME = 'sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01'
+const WAKE_URL = `https://github.com/k2-fsa/sherpa-onnx/releases/download/kws-models/${WAKE_NAME}.tar.bz2`
+export const WAKE_SIZE_MB = 18
+
+export function wakeFiles(root = cacheDir()) {
+  const dir = join(root, 'models', WAKE_NAME)
+  const part = (kind: string) => join(dir, `${kind}-epoch-12-avg-2-chunk-16-left-64.int8.onnx`)
+  return {
+    encoder: part('encoder'),
+    decoder: part('decoder'),
+    joiner: part('joiner'),
+    tokens: join(dir, 'tokens.txt'),
+    bpe: join(dir, 'bpe.model'),
+  }
+}
+
+export function isWakeReady(root = cacheDir()): boolean {
+  return Object.values(wakeFiles(root)).every(isPresent)
+}
+
+/**
+ * Downloads a .tar.bz2 from the sherpa-onnx releases and unpacks its one
+ * folder into the models folder. The archive goes to a scratch folder first,
+ * so a failed download never leaves half a model behind.
+ */
+export async function fetchArchive(url: string, name: string, root = cacheDir(), fetchImpl: typeof fetch = fetch) {
+  const models = join(root, 'models')
+  const work = join(models, `${name}.download`)
+  rmSync(work, { recursive: true, force: true })
+  mkdirSync(work, { recursive: true })
+  try {
+    const res = await fetchImpl(url)
+    if (!res.ok || !res.body) {
+      throw new Error(`Could not download ${url} (HTTP ${res.status})`)
+    }
+    await pipeline(Readable.fromWeb(res.body as never), createWriteStream(join(work, 'archive.tar.bz2')))
+    // Windows ships bsdtar; an older GNU tar earlier on PATH may not read bz2.
+    const tar = process.platform === 'win32' ? join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'tar.exe') : 'tar'
+    const done = spawnSync(tar, ['-xjf', 'archive.tar.bz2'], { cwd: work, windowsHide: true })
+    if (done.status !== 0) {
+      throw new Error(`Could not unpack ${name}: ${done.stderr?.toString().trim() || done.error?.message}`)
+    }
+    rmSync(join(models, name), { recursive: true, force: true })
+    renameSync(join(work, name), join(models, name))
+  } finally {
+    rmSync(work, { recursive: true, force: true })
+  }
+}
+
+/** Downloads one plain file into the models folder, unless it is there. */
+export async function fetchFile(url: string, file: string, root = cacheDir(), fetchImpl: typeof fetch = fetch) {
+  const path = join(root, 'models', file)
+  if (isPresent(path)) {
+    return path
+  }
+  mkdirSync(join(root, 'models'), { recursive: true })
+  const res = await fetchImpl(url)
+  if (!res.ok || !res.body) {
+    throw new Error(`Could not download ${url} (HTTP ${res.status})`)
+  }
+  const part = `${path}.part`
+  try {
+    await pipeline(Readable.fromWeb(res.body as never), createWriteStream(part))
+    renameSync(part, path)
+  } catch (error) {
+    rmSync(part, { force: true })
+    throw error
+  }
+  return path
+}
+
+/** Downloads and unpacks the wake word model, once. */
+export async function ensureWakeModel(root = cacheDir(), fetchImpl: typeof fetch = fetch) {
+  if (!isWakeReady(root)) {
+    await fetchArchive(WAKE_URL, WAKE_NAME, root, fetchImpl)
+  }
+  if (!isWakeReady(root)) {
+    throw new Error('The downloaded wake word model is missing files')
+  }
+  return wakeFiles(root)
 }
