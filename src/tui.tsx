@@ -159,6 +159,8 @@ export default Plugin.define({
       return route.type === 'session' ? `session:${route.sessionID}` : route.type
     }
     let dictationRoute = ''
+    /** The screen a follow-up belongs to: the session whose reply was just read. */
+    let followUpRoute = ''
 
     const endHandsFree = async (ending: Ending) => {
       clearInterval(ticker)
@@ -437,6 +439,11 @@ export default Plugin.define({
           if (reason === 'followup') {
             // A short sound says "your turn"; listening starts once it has played.
             await chimePlayer.play(chimeSamples(24000), 24000).catch(() => {})
+            // Moved to another session while it chimed: don't answer into that one.
+            if (routeKey() !== followUpRoute) {
+              handsFree.dictationDone()
+              return
+            }
           }
           quiet = new Quiet(sendAfterMs, reason === 'followup' ? followUpMs : 8000)
           ticker = setInterval(() => {
@@ -535,8 +542,10 @@ export default Plugin.define({
     }
     const announce = (sessionID: string, title: string, text: () => Promise<string> | string, followUp = false) => {
       const speak = handsFree.isOn && speakReplies
-      // A follow-up only for the session on screen, so an answer lands in the right prompt.
-      followUp = followUp && followUpMs > 0 && routeKey() === `session:${sessionID}`
+      // A follow-up only for the session on screen, checked again when the
+      // reply has been read and after the chime, so an answer lands in the right prompt.
+      const replyRoute = `session:${sessionID}`
+      const followUpCheck = followUp && followUpMs > 0 ? () => routeKey() === replyRoute && ((followUpRoute = replyRoute), true) : false
       const popup = settings.popups !== false
       if ((!speak && !popup) || !isMine(sessionID)) {
         return
@@ -550,7 +559,7 @@ export default Plugin.define({
         }
         if (speak) {
           // After a finished reply, listen for an answer without the wake word.
-          void handsFree.say(speechText(reply) || 'Done.', followUp)
+          void handsFree.say(speechText(reply) || 'Done.', followUpCheck)
         }
       })
     }

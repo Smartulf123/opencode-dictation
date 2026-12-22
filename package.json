@@ -1,6 +1,6 @@
 {
   "name": "opencode-dictation",
-  "version": "0.3.1",
+  "version": "0.3.2",
   "description": "Voice dictation for the OpenCode CLI: click the mic or say \"Hey Open Code\", speak, and your words are typed into the prompt; replies can be read back. Runs locally and offline.",
   "keywords": [
     "opencode",

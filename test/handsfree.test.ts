@@ -243,7 +243,7 @@ describe('conversation', () => {
     const reasons: string[] = []
     const hf = new HandsFree({ onWake: (_s, reason) => reasons.push(reason) }, speaker)
     await hf.start(mic, fakeWake())
-    void hf.say('Done. I fixed it.', true)
+    void hf.say('Done. I fixed it.', () => true)
     await Bun.sleep(0)
     expect(hf.state).toBe('speaking')
     speaker.release!()
@@ -263,9 +263,26 @@ describe('conversation', () => {
     await Bun.sleep(0)
     speaker.release!()
     await Bun.sleep(0)
-    void hf.say('A long reply.', true)
+    void hf.say('A long reply.', () => true)
     await Bun.sleep(0)
     hf.hush()
+    await Bun.sleep(0)
+    expect(reasons).toEqual([])
+    expect(hf.state).toBe('waiting')
+    await hf.stop()
+  })
+
+  test('no follow-up when the user moved to another session while it was talking', async () => {
+    const mic = new FakeMic()
+    const speaker = new FakeSpeaker()
+    const reasons: string[] = []
+    const hf = new HandsFree({ onWake: (_s, reason) => reasons.push(reason) }, speaker)
+    await hf.start(mic, fakeWake())
+    let onSameSession = true
+    void hf.say('Done.', () => onSameSession)
+    await Bun.sleep(0)
+    onSameSession = false
+    speaker.release!()
     await Bun.sleep(0)
     expect(reasons).toEqual([])
     expect(hf.state).toBe('waiting')

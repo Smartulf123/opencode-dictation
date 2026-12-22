@@ -30,8 +30,11 @@ export class HandsFree {
   private deafUntil = 0
   private queue: string[] = []
   private talking = false
-  /** After what is being said now, listen for a follow-up without the wake word. */
-  private followUpAfter = false
+  /**
+   * After what is being said now, listen for a follow-up without the wake
+   * word, if this still says yes then (the user may have moved on meanwhile).
+   */
+  private followUpAfter: (() => boolean) | false = false
 
   constructor(
     private readonly events: HandsFreeEvents,
@@ -130,12 +133,12 @@ export class HandsFree {
    * Says something, after any dictation in progress. With `followUp`, it then
    * listens for an answer straight away, without the wake word.
    */
-  async say(text: string, followUp = false): Promise<void> {
+  async say(text: string, followUp: (() => boolean) | false = false): Promise<void> {
     if (!this.isOn || !text) {
       return
     }
     this.queue.push(text)
-    if (followUp) this.followUpAfter = true
+    if (followUp) this.followUpAfter = followUp
     await this.speakNext()
   }
 
@@ -175,9 +178,11 @@ export class HandsFree {
         this.deafUntil = this.now() + DEAF_AFTER_MS
         this.wake?.reset()
         this.setState('waiting')
-        if (this.followUpAfter && !this.queue.length) {
+        const stillWanted = this.followUpAfter
+        if (stillWanted && !this.queue.length && stillWanted()) {
           this.listen()
         }
+        this.followUpAfter = false
       }
     }
   }
