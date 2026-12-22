@@ -1,7 +1,7 @@
 // Speaking with the voice the computer already has: offline, nothing to
 // download, and it reads numbers and file names properly.
 // Windows: System.Speech. macOS: say. Linux: spd-say or espeak-ng.
-import { spawn, type ChildProcess } from 'node:child_process'
+import { spawn, spawnSync, type ChildProcess } from 'node:child_process'
 import { appendFileSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -19,29 +19,63 @@ export const SPAWN_CWD = homedir()
 
 export interface Speaker {
   /** Resolves when the text has been spoken (or stopped). */
-  speak(text: string): Promise<void>
+  speak(text: string, language?: string): Promise<void>
   stop(): void
 }
 
 type Command = [string, string[]]
 
-/** The programs to try, in order. The text always goes in on stdin, never on the command line. */
-export function speechCommands(platform: string, rate = 0): Command[] {
+/** Exit code of the Windows speaker when no installed voice speaks the language. */
+export const NO_VOICE = 3
+
+/** A two-letter language code, or nothing: it ends up in a command line. */
+function safeLanguage(language?: string): string | undefined {
+  return language && /^[a-z]{2}$/.test(language) ? language : undefined
+}
+
+/** The installed macOS voice for a language, from `say -v ?`. */
+function macVoice(language: string): string | undefined {
+  const list = spawnSync('say', ['-v', '?'], { encoding: 'utf8', cwd: SPAWN_CWD }).stdout ?? ''
+  const line = list.split('\n').find(l => new RegExp(`\\s${language}[_-][A-Z]{2}\\s`).test(l))
+  return line?.match(/^(.+?)\s{2,}/)?.[1]?.trim()
+}
+
+/**
+ * The programs to try, in order. The text always goes in on stdin, never on
+ * the command line. With a language, a voice for it is picked, and when the
+ * computer has none nothing is said (rather than reading it wrongly).
+ */
+export function speechCommands(platform: string, rate = 0, language?: string): Command[] {
+  const lang = safeLanguage(language)
   if (platform === 'win32') {
+    const pick = lang
+      ? `$v=$s.GetInstalledVoices()|?{$_.Enabled -and $_.VoiceInfo.Culture.TwoLetterISOLanguageName -eq '${lang}'}|select -First 1; ` +
+        `if(-not $v){exit ${NO_VOICE}}; $s.SelectVoice($v.VoiceInfo.Name); `
+      : ''
     const script =
       '[Console]::InputEncoding=[Text.Encoding]::UTF8; Add-Type -AssemblyName System.Speech; ' +
       `$s=New-Object System.Speech.Synthesis.SpeechSynthesizer; $s.Rate=${Math.round(Math.max(-10, Math.min(10, rate)))}; ` +
+      pick +
       '$s.Speak([Console]::In.ReadToEnd())'
     return [[powershell(), ['-NoProfile', '-NonInteractive', '-Command', script]]]
   }
   if (platform === 'darwin') {
+    if (lang) {
+      const voice = macVoice(lang)
+      return voice ? [['say', ['-v', voice, '-f', '-']]] : []
+    }
     return [['say', ['-f', '-']]]
   }
-  return [
-    ['spd-say', ['-w', '-e']],
-    ['espeak-ng', ['--stdin']],
-    ['espeak', ['--stdin']],
-  ]
+  return lang
+    ? [
+        ['spd-say', ['-w', '-e', '-l', lang]],
+        ['espeak-ng', ['-v', lang, '--stdin']],
+      ]
+    : [
+        ['spd-say', ['-w', '-e']],
+        ['espeak-ng', ['--stdin']],
+        ['espeak', ['--stdin']],
+      ]
 }
 
 export class SystemSpeaker implements Speaker {
@@ -53,31 +87,40 @@ export class SystemSpeaker implements Speaker {
     private readonly platform: string = process.platform,
   ) {}
 
-  async speak(text: string): Promise<void> {
+  /**
+   * Says `text`, in `language` when given. Resolves false when the computer
+   * has no voice for that language, so nothing was said.
+   */
+  async speak(text: string, language?: string): Promise<void> {
+    await this.speakIn(text, language)
+  }
+
+  async speakIn(text: string, language?: string): Promise<boolean> {
     // For tests: write what would be said to a file instead.
     const log = process.env.OPENCODE_DICTATION_SPEAK_LOG
     if (log) {
-      appendFileSync(log, `${text}\n`)
-      return
+      appendFileSync(log, `${language && language !== 'en' ? `[${language}] ` : ''}${text}\n`)
+      return true
     }
     this.stop()
     this.stopped = false
-    for (const [command, args] of speechCommands(this.platform, this.rate)) {
+    const commands = speechCommands(this.platform, this.rate, language)
+    for (const [command, args] of commands) {
       const ran = await this.run(command, args, text)
-      if (ran || this.stopped) {
-        return
-      }
+      if (ran === 'no-voice') return false
+      if (ran === 'ok' || this.stopped) return true
     }
+    if (language && language !== 'en') return false
     throw new Error('No speech program found (on Linux install speech-dispatcher or espeak-ng)')
   }
 
-  /** False when the program is not installed. */
-  private run(command: string, args: string[], text: string): Promise<boolean> {
+  /** 'missing' when the program is not installed. */
+  private run(command: string, args: string[], text: string): Promise<'ok' | 'missing' | 'no-voice'> {
     return new Promise(resolve => {
       const child = spawn(command, args, { stdio: ['pipe', 'ignore', 'ignore'], windowsHide: true, cwd: SPAWN_CWD })
       this.child = child
-      child.on('error', () => resolve(false))
-      child.on('close', () => resolve(true))
+      child.on('error', () => resolve('missing'))
+      child.on('close', code => resolve(code === NO_VOICE ? 'no-voice' : 'ok'))
       child.stdin?.on('error', () => {})
       child.stdin?.end(text)
     })

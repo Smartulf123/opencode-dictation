@@ -59,6 +59,13 @@ Replies are read out whole, in **Kokoro**, a natural voice that runs on your com
 
 If Kokoro can't load, or you choose it with `/dictate-voice`, your computer's own voice reads instead: Windows voices, `say` on macOS, `spd-say` or `espeak-ng` on Linux.
 
+## Languages
+
+- **Dictation** works in the 99 languages Whisper knows. It detects the language by itself; set `"language": "es"` (or another code) for more reliable short phrases.
+- **Replies** come in whatever language you write in; that is up to the model.
+- **Reading replies aloud:** the natural voice speaks English. A reply in another language is read by your computer's own voice for that language if one is installed (Windows: Settings > Time & language > Speech), and otherwise only shown in the pop-up, never read out wrongly.
+- **The wake phrase and voice commands** ("Hey OpenCode", "send it", "cancel that") are English.
+
 ## Pop-ups
 
 When OpenCode finishes, stops with an error, or needs your permission, a system pop-up says so, with the first sentence of the reply. You see it in the browser, in a game, wherever you are. It works whether hands-free is on or not; `/dictate-popups` turns it off and on. Windows shows a normal notification, macOS uses Notification Center, Linux uses `notify-send`. (OpenCode's own `attention.notifications` setting doesn't show pop-ups on Windows.) Only sessions open in this terminal are read out.

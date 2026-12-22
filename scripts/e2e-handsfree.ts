@@ -70,12 +70,15 @@ let d = await launch(work, {
 })
 try {
   // The first time, it asks once whether to turn hands-free on.
-  await d.waitFor(/Turn on hands-free\?|What's new/, 30000)
+  await d.waitFor(/Talk to OpenCode|What's new/, 30000)
   if (d.text().includes("What's new")) {
     d.write('\x1b')
-    await d.waitFor('Turn on hands-free?', 15000)
+    await d.waitFor('Talk to OpenCode', 15000)
   }
   check(true, 'a new user is asked once whether to turn hands-free on')
+  await Bun.sleep(500)
+  const dialog = d.text()
+  check(/Turn on/i.test(dialog) && /Not now/i.test(dialog), 'the question shows both buttons')
   d.write('\r')
   await d.waitFor('say “Hey OpenCode”', 30000)
   check(true, 'saying yes turns it on, with no /handsfree: the bar says "Hey OpenCode"')
@@ -135,7 +138,7 @@ try {
     await d.waitForGone("What's new")
   }
   await d.waitFor('say “Hey OpenCode”', 30000)
-  check(!d.text().includes('Turn on hands-free?'), 'the next session has it on by itself, without asking again')
+  check(!d.text().includes('Talk to OpenCode'), 'the next session has it on by itself, without asking again')
 
   d.write('/handsfree')
   await Bun.sleep(600)
@@ -148,7 +151,7 @@ try {
   d = await launch(work, { ...isolated, OPENCODE_DICTATION_WAV: quiet })
   await d.waitFor(/Ask anything|What's new/, 30000)
   await Bun.sleep(4000)
-  check(!d.text().includes('say “Hey OpenCode”') && !d.text().includes('Turn on hands-free?'), 'off is remembered: the next session stays off, without asking')
+  check(!d.text().includes('say “Hey OpenCode”') && !d.text().includes('Talk to OpenCode'), 'off is remembered: the next session stays off, without asking')
 } catch (error) {
   failures++
   console.log(`FAIL  ${error instanceof Error ? error.message : error}`)

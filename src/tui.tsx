@@ -14,7 +14,8 @@ import { NeuralSpeaker } from './core/neural-speaker'
 import { SystemSpeaker, WavPlayer, chimeSamples, type Speaker } from './core/speaker'
 import { VOICES, ensureVoice, isVoiceName, isVoiceReady, type VoiceName } from './core/voices'
 import { showPopup } from './core/popup'
-import { speechText, summarize } from './core/summary'
+import { toSpeech, speechText, summarize } from './core/summary'
+import { guessLanguage } from './core/language'
 import { DEFAULT_PHRASE, createWakeWord, displayPhrase, type WakeWord } from './core/wake'
 import {
   MODEL_NAMES,
@@ -395,7 +396,13 @@ export default Plugin.define({
       }
     }
     const replyVoice: Speaker = {
-      async speak(text) {
+      async speak(text, language = 'en') {
+        if (language !== 'en') {
+          // The natural voice only speaks English: another language gets a
+          // system voice for it, or stays silent (the pop-up still shows it).
+          await systemVoice.speakIn(text, language).catch(() => false)
+          return
+        }
         const speaker = neuralFor(voice())
         if (speaker) {
           try {
@@ -559,7 +566,8 @@ export default Plugin.define({
         }
         if (speak) {
           // After a finished reply, listen for an answer without the wake word.
-          void handsFree.say(speechText(reply) || 'Done.', followUpCheck)
+          const language = guessLanguage(toSpeech(reply))
+          void handsFree.say(speechText(reply, 1500, language) || 'Done.', followUpCheck, language)
         }
       })
     }
@@ -597,8 +605,11 @@ export default Plugin.define({
       let wanted = options.handsfree === true || settings.handsFree === 'on'
       if (!wanted && settings.handsFree === '' && options.handsfree !== false) {
         const yes = await context.ui.dialog.confirm({
-          title: 'Hands-free voice',
-          message: `Turn on hands-free? Say "${wakeLabel}" to talk to OpenCode; replies are read out, and you can answer straight after without the wake phrase. Turn it off any time with /handsfree.`,
+          title: 'Talk to OpenCode',
+          message:
+            `Say "${wakeLabel}", then what you want. It is sent when you stop talking, the reply is read out, ` +
+            'and you can answer straight away. The microphone listens while OpenCode is open; ' +
+            'your voice is turned into text on this computer. Turn on hands-free? (/handsfree turns it off.)',
           label: { confirm: 'Turn on', cancel: 'Not now' },
         })
         await setSettings(d => {

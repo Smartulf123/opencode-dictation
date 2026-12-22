@@ -40,10 +40,12 @@ export function summarize(markdown: string, limit = 160): string {
  * The whole reply as something to listen to: no code, tables or markdown.
  * Very long replies stop at a sentence near `limit` characters, with a note.
  */
-export function speechText(markdown: string, limit = 1500): string {
+export function speechText(markdown: string, limit = 1500, language = 'en'): string {
   const text = toSpeech(markdown)
   if (text.length <= limit) return text
   const cut = text.slice(0, limit)
   const end = Math.max(cut.lastIndexOf('. '), cut.lastIndexOf('! '), cut.lastIndexOf('? '))
-  return `${end > 200 ? cut.slice(0, end + 1) : cut.replace(/\s+\S*$/, '.')} The rest is in OpenCode.`
+  const kept = end > 200 ? cut.slice(0, end + 1) : cut.replace(/\s+\S*$/, '.')
+  // The note is in English, so only English replies get it.
+  return language === 'en' ? `${kept} The rest is in OpenCode.` : kept
 }

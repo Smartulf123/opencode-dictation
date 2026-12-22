@@ -42,7 +42,10 @@ type Sherpa = {
   }
   OfflineRecognizer: {
     createAsync(config: object): Promise<{
-      createStream(): { acceptWaveform(wave: { sampleRate: number; samples: Float32Array }): void }
+      createStream(): {
+        acceptWaveform(wave: { sampleRate: number; samples: Float32Array }): void
+        setOption?(key: string, value: string): void
+      }
       decodeAsync(stream: object): Promise<unknown>
       getResult(stream: object): { text: string }
     }>
@@ -52,6 +55,13 @@ type Sherpa = {
 async function loadSherpa(): Promise<Sherpa> {
   const mod = (await import('sherpa-onnx-node')) as unknown as Sherpa & { default?: Sherpa }
   return mod.default ?? mod
+}
+
+/** Per-stream Whisper limits: room for dense speech, still a stop for runaway output. */
+export const WHISPER_STREAM_OPTIONS: Record<string, string> = {
+  max_tokens_per_second: '25',
+  // -1: the most the model allows.
+  max_context_tokens: '-1',
 }
 
 export async function createEngine(files: ModelFiles, options: EngineOptions = {}): Promise<Engine> {
@@ -115,6 +125,13 @@ export async function createEngine(files: ModelFiles, options: EngineOptions = {
     recognizer: {
       async transcribe(samples) {
         const stream = recognizer.createStream()
+        // Whisper's defaults (6 tokens a second, half the context) cut off
+        // token-dense languages such as Spanish, and the native warning about
+        // it is printed straight over the TUI. These limits only guard against
+        // runaway output, so give speech plenty of room (issue #1).
+        for (const [key, value] of Object.entries(WHISPER_STREAM_OPTIONS)) {
+          stream.setOption?.(key, value)
+        }
         stream.acceptWaveform({ sampleRate: SAMPLE_RATE, samples })
         await recognizer.decodeAsync(stream)
         return recognizer.getResult(stream).text
