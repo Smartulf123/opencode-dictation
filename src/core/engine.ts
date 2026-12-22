@@ -3,6 +3,7 @@
 // and Linux) turns each phrase into text, on the CPU, offline.
 import type { ModelFiles } from './models'
 import { SAMPLE_RATE } from './audio'
+import { WhisperProcess } from './whisper-process'
 
 /** Splits a stream of frames into finished phrases. */
 export interface Segmenter {
@@ -18,6 +19,8 @@ export interface Segmenter {
 /** Turns one phrase of audio into text. */
 export interface Recognizer {
   transcribe(samples: Float32Array): Promise<string>
+  /** Stops a recognizer that runs in its own process. */
+  dispose?(): void
 }
 
 export type Engine = { segmenter: Segmenter; recognizer: Recognizer }
@@ -64,9 +67,30 @@ export const WHISPER_STREAM_OPTIONS: Record<string, string> = {
   max_context_tokens: '-1',
 }
 
-export async function createEngine(files: ModelFiles, options: EngineOptions = {}): Promise<Engine> {
-  const sherpa = await loadSherpa()
-  const threads = options.threads ?? 4
+/**
+ * Whisper in its own process (so its native warnings never reach OpenCode's
+ * screen), or in this one if that process can't be started.
+ */
+async function createRecognizer(sherpa: Sherpa, files: ModelFiles, options: EngineOptions, threads: number): Promise<Recognizer> {
+  if (!process.env.OPENCODE_DICTATION_IN_PROCESS) {
+    const outside = new WhisperProcess({
+      encoder: files.encoder,
+      decoder: files.decoder,
+      tokens: files.tokens,
+      language: options.language ?? '',
+      threads,
+      // Tests force the token-limit warning with a tiny limit, to check it never reaches the screen.
+      options: process.env.OPENCODE_DICTATION_TEST_TOKENS
+        ? { ...WHISPER_STREAM_OPTIONS, max_tokens_per_second: process.env.OPENCODE_DICTATION_TEST_TOKENS }
+        : WHISPER_STREAM_OPTIONS,
+    })
+    try {
+      await outside.start()
+      return { transcribe: samples => outside.transcribe(samples), dispose: () => outside.dispose() }
+    } catch {
+      outside.dispose()
+    }
+  }
   const recognizer = await sherpa.OfflineRecognizer.createAsync({
     featConfig: { sampleRate: SAMPLE_RATE, featureDim: 80 },
     modelConfig: {
@@ -82,6 +106,26 @@ export async function createEngine(files: ModelFiles, options: EngineOptions = {
       debug: 0,
     },
   })
+  return {
+    async transcribe(samples) {
+      const stream = recognizer.createStream()
+      // Whisper's defaults (6 tokens a second, half the context) cut off
+      // token-dense languages such as Spanish (issue #1).
+      for (const [key, value] of Object.entries(WHISPER_STREAM_OPTIONS)) {
+        stream.setOption?.(key, value)
+      }
+      if (process.env.OPENCODE_DICTATION_TEST_TOKENS) stream.setOption?.('max_tokens_per_second', process.env.OPENCODE_DICTATION_TEST_TOKENS)
+      stream.acceptWaveform({ sampleRate: SAMPLE_RATE, samples })
+      await recognizer.decodeAsync(stream)
+      return recognizer.getResult(stream).text
+    },
+  }
+}
+
+export async function createEngine(files: ModelFiles, options: EngineOptions = {}): Promise<Engine> {
+  const sherpa = await loadSherpa()
+  const threads = options.threads ?? 4
+  const recognizer = await createRecognizer(sherpa, files, options, threads)
   const vadConfig = {
     sileroVad: {
       model: files.vad,
@@ -122,20 +166,6 @@ export async function createEngine(files: ModelFiles, options: EngineOptions = {
       isSpeaking: () => vad.isDetected(),
       reset: () => vad.reset(),
     },
-    recognizer: {
-      async transcribe(samples) {
-        const stream = recognizer.createStream()
-        // Whisper's defaults (6 tokens a second, half the context) cut off
-        // token-dense languages such as Spanish, and the native warning about
-        // it is printed straight over the TUI. These limits only guard against
-        // runaway output, so give speech plenty of room (issue #1).
-        for (const [key, value] of Object.entries(WHISPER_STREAM_OPTIONS)) {
-          stream.setOption?.(key, value)
-        }
-        stream.acceptWaveform({ sampleRate: SAMPLE_RATE, samples })
-        await recognizer.decodeAsync(stream)
-        return recognizer.getResult(stream).text
-      },
-    },
+    recognizer,
   }
 }

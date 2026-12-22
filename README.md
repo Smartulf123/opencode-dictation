@@ -61,10 +61,36 @@ If Kokoro can't load, or you choose it with `/dictate-voice`, your computer's ow
 
 ## Languages
 
-- **Dictation** works in the 99 languages Whisper knows. It detects the language by itself; set `"language": "es"` (or another code) for more reliable short phrases.
-- **Replies** come in whatever language you write in; that is up to the model.
-- **Reading replies aloud:** the natural voice speaks English. A reply in another language is read by your computer's own voice for that language if one is installed (Windows: Settings > Time & language > Speech), and otherwise only shown in the pop-up, never read out wrongly.
-- **The wake phrase and voice commands** ("Hey OpenCode", "send it", "cancel that") are English.
+**Dictation is English by default.** Whisper is far more accurate in English than in other languages, and letting it guess the language turns short phrases in other languages (and background noise) into nonsense in a third language. Dictating in another language works, but expect more mistakes; see [Dictating in another language](#dictating-in-another-language).
+
+| | English | Other languages |
+|---|---|---|
+| Dictation (your speech into text) | the default, best accuracy | set `language`; experimental, use the `small` model |
+| Replies (what the model writes) | | whatever language you write in; up to the model |
+| Reading replies aloud | Kokoro | a natural voice of its own for Norwegian, Swedish, Danish, German, Spanish, French, Italian, Portuguese, Dutch, Finnish and Polish; otherwise your computer's voice for it, or only the pop-up |
+| "Hey OpenCode" and voice commands ("send it", "cancel that") | yes | English words only |
+
+### Dictating in another language
+
+Three steps. They're written so you can also paste them to your AI coding agent and ask it to do them.
+
+1. **Set the language** in `~/.config/opencode/cli.json` (on Windows `%USERPROFILE%\.config\opencode\cli.json`; create the file if it isn't there). Plugin options go in this file, **not** in `opencode.json`. Add an entry with options to its `plugins` list, with `"*"` first so your other plugins keep loading:
+
+   ```json
+   {
+     "plugins": ["*", { "package": "opencode-dictation", "options": { "language": "no" } }]
+   }
+   ```
+
+   If `cli.json` already has a `plugins` list, add the entry to it and keep what is there. Leave `opencode.json` as it is: the plugin still loads only once.
+
+   Use the language's two-letter code: `no` Norwegian, `sv` Swedish, `da` Danish, `de` German, `es` Spanish, `fr` French, `it` Italian, `pt` Portuguese, `nl` Dutch, `fi` Finnish, `pl` Polish, `ja` Japanese, and so on (any language [Whisper supports](https://github.com/openai/whisper#available-models-and-languages)). `"auto"` lets Whisper guess the language for each phrase, which is unreliable for short ones.
+
+2. **Switch to the small model:** restart OpenCode, type `/dictate-model` and pick `small` (about 360 MB, downloaded once). It is much better than `base` outside English; in our tests `base` got short Norwegian phrases badly wrong and `small` got them nearly word for word. Each phrase takes about 1.5 s instead of under one.
+
+3. **Restart OpenCode** and dictate. If a word keeps coming out wrong, type it instead; Whisper won't learn it.
+
+Reading replies aloud needs no setup: each reply is read in its own language. Voices for the languages above are downloaded the first time a reply in that language comes (about 20 MB each, plus a 9 MB helper once). For any other language your computer's own voice for it is used if one is installed (Windows: Settings > Time & language > Speech); otherwise the reply is only shown in the pop-up, never read out wrongly. The reply's language is found from the reply itself, with your prompt as a hint for short replies. To keep the downloads away, set `"languageVoices": false`.
 
 ## Pop-ups
 
@@ -78,27 +104,30 @@ When OpenCode finishes, stops with an error, or needs your permission, a system 
 | `base` | about 155 MB | the default: a good balance on a laptop CPU |
 | `small` | about 360 MB | most accurate, slower on a CPU |
 
-All three understand about 100 languages and detect the language by themselves. On a laptop CPU a phrase with `base` takes about a quarter of a second.
+All three understand about 100 languages, but are far more accurate in English; for other languages use `small` (see [Dictating in another language](#dictating-in-another-language)). On a laptop CPU a phrase with `base` takes about a quarter of a second.
 
 ## Options
 
-Give options by writing the plugin's entry in `~/.config/opencode/opencode.json` (on Windows `%USERPROFILE%\.config\opencode\opencode.json`) as an object:
+Plugin options go in `~/.config/opencode/cli.json` (on Windows `%USERPROFILE%\.config\opencode\cli.json`; create it if it isn't there), **not** in `opencode.json`. Add an entry for the plugin with its options, after `"*"` so your other plugins keep loading:
 
 ```json
 {
   "plugins": [
+    "*",
     {
       "package": "opencode-dictation",
-      "options": { "key": "ctrl+r", "language": "en", "model": "small", "sendOnEnter": false }
+      "options": { "key": "ctrl+r", "language": "no", "sendOnEnter": false }
     }
   ]
 }
 ```
 
+Restart OpenCode after changing it. Settings you choose inside OpenCode (`/dictate-model`, `/dictate-voice`, `/dictate-mic`, `/handsfree`, `/dictate-popups`) are remembered on their own and need no options.
+
 | Option | Default | What it does |
 |---|---|---|
 | `key` | `alt+v` | The shortcut that starts and stops dictation |
-| `language` | detect | A Whisper language code (`en`, `de`, `no`, `es`, ...). Setting it is faster and more accurate than detection |
+| `language` | `en` | The dictation language: a Whisper code (`no`, `de`, `es`, ...) or `auto` to guess each phrase. See [Dictating in another language](#dictating-in-another-language) |
 | `model` | `base` | The first model to use; `/dictate-model` changes it later |
 | `sendOnEnter` | `true` | With `false`, Enter only stops dictating and the prompt waits for a second Enter |
 | `handsfree` | ask | `true` or `false` to skip the first-run question; otherwise your last `/handsfree` choice is remembered |
@@ -110,6 +139,7 @@ Give options by writing the plugin's entry in `~/.config/opencode/opencode.json`
 | `voice` | `kokoro` | `kokoro` or `system`; `/dictate-voice` changes it later |
 | `rate` | `1` | Speed of the system voice, -10 to 10 |
 | `popups` | `true` | With `false`, no pop-up when OpenCode is done |
+| `languageVoices` | `true` | With `false`, replies in other languages use your computer's voice (or only the pop-up) instead of downloading a natural voice for them |
 
 ## Good to know
 
@@ -127,8 +157,12 @@ The plugin itself is MIT. It downloads these models the first time they are need
 | [Silero VAD](https://github.com/snakers4/silero-vad) | finding the pauses | 1 MB | MIT |
 | sherpa-onnx keyword spotter (zipformer, GigaSpeech, 3.3M) | the "Hey OpenCode" wake phrase | 18 MB | Apache-2.0 (model card) |
 | [Kokoro](https://github.com/hexgrad/kokoro) v1.1 | reading replies aloud | 365 MB | Apache-2.0 |
+| [Piper](https://github.com/rhasspy/piper) voices (int8, from the sherpa-onnx releases): no_NO talesyntese, sv_SE nst, da_DK talesyntese, de_DE thorsten, es_ES davefx, fr_FR siwis, it_IT paola, pt_BR faber, nl_NL ronnie, fi_FI harri, pl_PL darkman | reading replies in those languages, each only when needed | about 20 MB each | voice data CC0, except French: SIWIS French speech synthesis database, CC-BY 4.0 |
+| [eSpeak NG](https://github.com/espeak-ng/espeak-ng) (the `espeak-ng` 1.0.2 package, compiled to WebAssembly) | turning text in those languages into speech sounds | 9 MB | **GPL-3.0-or-later**, used only by the separate voice pack helper |
 
-All of them run through [sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx) (Apache-2.0), with prebuilt packages for Windows, macOS and Linux.
+All of them run through [sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx) (Apache-2.0), with prebuilt packages for Windows, macOS and Linux. Every download is checked against a pinned SHA-256 before it is used. The reply's language is found with [franc](https://github.com/wooorm/franc) (MIT).
+
+**The voice pack helper** ([`voice-pack/`](voice-pack/)) is a small separate program under GPL-3.0-or-later, because eSpeak NG is GPL. The plugin never loads it or eSpeak NG: it starts the helper as its own process, with the same program OpenCode runs on, and talks to it over stdin and stdout. It is only used for replies in the languages above.
 
 ## How it works
 

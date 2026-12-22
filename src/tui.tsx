@@ -4,6 +4,7 @@
 // as you pause. Click again to stop, Enter to stop and send, Esc to cancel.
 // Speech is turned into text on this computer with Whisper; nothing is sent
 // anywhere.
+import { readFileSync } from 'node:fs'
 import { Show } from 'solid-js'
 import { Plugin } from '@opencode/plugin/tui'
 import { MicrophoneSource, WavFileSource, listMicrophones, type AudioSource } from './core/audio'
@@ -12,10 +13,12 @@ import { HandsFree, Quiet, voiceCommand, type Ending, type HandsFreeState } from
 import { holdLock, lockHolder, releaseLock } from './core/lock'
 import { NeuralSpeaker } from './core/neural-speaker'
 import { SystemSpeaker, WavPlayer, chimeSamples, type Speaker } from './core/speaker'
-import { VOICES, ensureVoice, isVoiceName, isVoiceReady, type VoiceName } from './core/voices'
+import { VOICES, ensureVoice, isVoiceName, isVoiceReady, type VoiceName , voiceModel } from './core/voices'
 import { showPopup } from './core/popup'
 import { toSpeech, speechText, summarize } from './core/summary'
-import { guessLanguage } from './core/language'
+import { dictationLanguage, guessLanguage } from './core/language'
+import { LanguageSpeaker } from './core/language-speaker'
+import { LANGUAGE_VOICES, LANGUAGE_VOICE_MB, hasLanguageVoice, isLanguageVoiceReady } from './core/language-voices'
 import { DEFAULT_PHRASE, createWakeWord, displayPhrase, type WakeWord } from './core/wake'
 import {
   MODEL_NAMES,
@@ -57,6 +60,8 @@ type Settings = {
   popups: boolean
   /** Hands-free, remembered across sessions: '' until the user has been asked. */
   handsFree: '' | 'on' | 'off'
+  /** Set once the tip about the small model for other languages has been shown. */
+  smallTip?: boolean
 }
 
 /** The stop-and-send hint shows during the first few dictations, then the footer stays short. */
@@ -73,7 +78,10 @@ export default Plugin.define({
   setup(context) {
     const options = context.options ?? {}
     const key: string = typeof options.key === 'string' ? options.key : 'alt+v'
-    const language: string = typeof options.language === 'string' ? options.language : ''
+    // Dictation is English unless set: guessing the language turns short
+    // phrases in other languages (and noise) into nonsense in a third one.
+    // "auto" asks Whisper to detect it anyway.
+    const language: string = dictationLanguage(options.language)
     const sendOnEnter = options.sendOnEnter !== false
     // A WAV file to "speak" instead of the microphone: for tests and demos.
     const testWav: string = options.testWav || process.env.OPENCODE_DICTATION_WAV || ''
@@ -127,6 +135,16 @@ export default Plugin.define({
           setLive(d => {
             d.note = 'loading model'
           })
+          // Other languages are much less accurate with the smaller models: say so, once.
+          if (language !== 'en' && name !== 'small' && !settings.smallTip) {
+            toast(
+              `Dictation in languages other than English works much better with the small model. Type /dictate-model and pick small (about ${MODEL_SIZE_MB.small} MB).`,
+              'info',
+            )
+            void setSettings(d => {
+              d.smallTip = true
+            })
+          }
           return createEngine(files, { language })
         })()
         engines.set(id, engine)
@@ -395,11 +413,36 @@ export default Plugin.define({
         toast(`Could not load the ${info.title} voice, using the system voice: ${errorText(error)}`, 'warning')
       }
     }
+    // The English voice's dictionary, read once, tells English replies from others.
+    let english: Set<string> | null | undefined
+    const englishWords = (): ((word: string) => boolean) | undefined => {
+      if (english === undefined) {
+        try {
+          english = new Set(readFileSync(voiceModel().lexicon, 'utf8').split('\n').map(line => line.slice(0, line.indexOf(' '))))
+        } catch {
+          english = null
+        }
+      }
+      return english ? word => english!.has(word) : undefined
+    }
+    // Replies in other languages: that language's natural voice (downloaded
+    // the first time), else a system voice for it, else only the pop-up.
+    const languageVoices = options.languageVoices !== false
+    const languageSpeaker = new LanguageSpeaker()
     const replyVoice: Speaker = {
       async speak(text, language = 'en') {
         if (language !== 'en') {
-          // The natural voice only speaks English: another language gets a
-          // system voice for it, or stays silent (the pop-up still shows it).
+          if (languageVoices && hasLanguageVoice(language)) {
+            const info = LANGUAGE_VOICES[language]!
+            if (!isLanguageVoiceReady(language)) {
+              toast(`Downloading the ${info.title} voice (about ${LANGUAGE_VOICE_MB} MB), once.`)
+            }
+            try {
+              return await languageSpeaker.speak(text, language)
+            } catch (error) {
+              toast(`Could not use the ${info.title} voice: ${errorText(error)}`, 'warning')
+            }
+          }
           await systemVoice.speakIn(text, language).catch(() => false)
           return
         }
@@ -415,6 +458,7 @@ export default Plugin.define({
       },
       stop() {
         neural?.speaker.stop()
+        languageSpeaker.stop()
         systemVoice.stop()
       },
     }
@@ -566,10 +610,19 @@ export default Plugin.define({
         }
         if (speak) {
           // After a finished reply, listen for an answer without the wake word.
-          const language = guessLanguage(toSpeech(reply))
+          const language = guessLanguage(toSpeech(reply), { isEnglishWord: englishWords(), context: lastPrompt(sessionID) })
           void handsFree.say(speechText(reply, 1500, language) || 'Done.', followUpCheck, language)
         }
       })
+    }
+    /** What the user last wrote in a session (already synced by lastReply). */
+    const lastPrompt = (sessionID: string): string => {
+      const messages = context.data.session.message.list(sessionID)
+      for (let i = messages.length - 1; i >= 0; i--) {
+        const message = messages[i]!
+        if (message.type === 'user') return message.text
+      }
+      return ''
     }
     const lastReply = async (sessionID: string) => {
       await context.data.session.message.sync(sessionID)
@@ -829,6 +882,8 @@ export default Plugin.define({
       await handsFree.stop()
       releaseLock()
       chimePlayer.dispose()
+      languageSpeaker.dispose()
+      for (const engine of engines.values()) void engine.then(e => e.recognizer.dispose?.()).catch(() => {})
       neural?.speaker.dispose()
       await session.cancel()
     }

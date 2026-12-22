@@ -2,7 +2,8 @@
 // A recorded clip stands in for the microphone: a pause, "Hey open code", a
 // pause, then a one-sentence prompt. The prompt is sent to your configured
 // model (one short message), and what would be read aloud is written to a log.
-import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { cacheDir } from '../src/core/models'
 import { join } from 'node:path'
 import { launch, type Driver } from './drive'
 
@@ -26,7 +27,15 @@ writeFileSync(join(config, 'service.json'), JSON.stringify({ port: 28977 }, null
 // A free OpenCode model (change with E2E_MODEL); free models have a daily limit.
 const testModel = process.env.E2E_MODEL ?? 'opencode/deepseek-v4.1-flash-free'
 writeFileSync(join(config, 'opencode.json'), JSON.stringify({ $schema: 'https://opencode.ai/config.json', model: testModel }, null, 2))
+// The plugin's own folder is separate too (its hands-free lock and settings),
+// so an OpenCode you have open doesn't get in the way; the downloaded models
+// are shared through a link, so nothing is downloaded again.
+const dictationHome = join(home, 'dictation')
+mkdirSync(dictationHome, { recursive: true })
+mkdirSync(join(cacheDir(), 'models'), { recursive: true })
+symlinkSync(join(cacheDir(), 'models'), join(dictationHome, 'models'), 'junction')
 const isolated = {
+  OPENCODE_DICTATION_HOME: dictationHome,
   XDG_CONFIG_HOME: join(home, 'config'),
   XDG_DATA_HOME: join(home, 'data'),
   XDG_CACHE_HOME: join(home, 'cache'),
@@ -130,7 +139,9 @@ try {
 
   // A new OpenCode remembers it: on again, no question, no /handsfree.
   await d.close()
-  d = await launch(work, { ...isolated, OPENCODE_DICTATION_WAV: quiet })
+  const spokenNo = join(work, '..', 'e2e-spoken-no.txt')
+  rmSync(spokenNo, { force: true })
+  d = await launch(work, { ...isolated, OPENCODE_DICTATION_WAV: quiet, OPENCODE_DICTATION_SPEAK_LOG: spokenNo })
   await d.waitFor(/Ask anything|What's new/, 30000)
   await Bun.sleep(1500)
   if (d.text().includes("What's new")) {
@@ -139,6 +150,33 @@ try {
   }
   await d.waitFor('say “Hey OpenCode”', 30000)
   check(!d.text().includes('Talk to OpenCode'), 'the next session has it on by itself, without asking again')
+
+  // A reply in Norwegian is read by the Norwegian voice (downloaded the first
+  // time), through the voice pack helper running next to OpenCode.
+  d.write('Svar på norsk med én kort setning: hva er hovedstaden i Norge?')
+  await Bun.sleep(400)
+  d.write('\r')
+  const readNo = () => {
+    try {
+      return readFileSync(spokenNo, 'utf8')
+    } catch {
+      return ''
+    }
+  }
+  await until('the Norwegian reply to be read', () => /\[audio \d/.test(readNo()), 180000).catch(() => {})
+  console.log(`      read aloud: "${readNo().trim().split('\n').join(' / ')}"`)
+  check(/^\[voice:no\] .*Oslo/im.test(readNo()), 'a Norwegian reply goes to the Norwegian voice')
+  check(/\[audio \d/.test(readNo()), 'the Norwegian voice made the audio inside OpenCode')
+  check(!/Could not use the Norwegian voice/.test(d.text()), 'no error about the Norwegian voice')
+  await d.waitFor('say “Hey OpenCode”', 30000)
+  // A second reply later in the conversation uses the same helper, still running.
+  const before = (readNo().match(/\[audio \d/g) ?? []).length
+  d.write('Og hva er hovedstaden i Sverige? Svar kort på norsk.')
+  await Bun.sleep(400)
+  d.write('\r')
+  await until('the second Norwegian reply', () => (readNo().match(/\[voice:no\]/g) ?? []).length >= 2 && (readNo().match(/\[audio \d/g) ?? []).length > before + 1, 180000).catch(() => {})
+  check(/Stockholm/.test(readNo()) && (readNo().match(/\[voice:no\]/g) ?? []).length >= 2, 'a second Norwegian reply is read too')
+  await d.waitFor('say “Hey OpenCode”', 30000)
 
   d.write('/handsfree')
   await Bun.sleep(600)

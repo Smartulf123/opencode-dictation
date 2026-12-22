@@ -34,6 +34,19 @@ export const DIGESTS: Record<string, string> = {
   'silero_vad.onnx': '9e2449e1087496d8d4caba907f23e0bd3f78d91fa552479bb9c23ac09cbb1fd6',
   'sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01.tar.bz2': 'f170013b4716e41b62b9bfd809687c207cef798ef9bc6534d524e17af9b6561a',
   'kokoro-multi-lang-v1_1.tar.bz2': 'b78e1ac42b852e839cceaafbe88f66806bf5860992d1d7b9a3f2ad1198427aed',
+  // The voices for replies in other languages, and the helper that turns their text into speech sounds.
+  'vits-piper-no_NO-talesyntese-medium-int8.tar.bz2': 'de0fc89178fabf0636554af8ae131b4dfe034866458bb7daa7026ee0d0d8d2f7',
+  'vits-piper-sv_SE-nst-medium-int8.tar.bz2': 'ac568458aac847d44b7945ba06f9b352122ae718b50b43af924a7ded8be1a933',
+  'vits-piper-da_DK-talesyntese-medium-int8.tar.bz2': '83c5b433e97c86109d659d7adcfc865bdf5bc570baa1e1ce8357f4fbf7346a7e',
+  'vits-piper-de_DE-thorsten-medium-int8.tar.bz2': '07e240b7b9c1fc9211d5a69512f8cbe11b3286c2ed79c15c076ac6ed427fdf13',
+  'vits-piper-es_ES-davefx-medium-int8.tar.bz2': '8bb8ac1cefb727caec9bd9c6c3185c673c8b42c53bd29bb25d5a7715dac37125',
+  'vits-piper-fr_FR-siwis-medium-int8.tar.bz2': '3909cff9b3cfd4820c66aa13bf554315c82e34899c161f0b446ece372bc4b5ec',
+  'vits-piper-it_IT-paola-medium-int8.tar.bz2': '2b975ed305391c056944a4dde67ee754dd824099503a860295bb4c1d724662d8',
+  'vits-piper-pt_BR-faber-medium-int8.tar.bz2': 'dbc8b1d7d729fd417ea78a350ed35696c928770ac93513d3f507bd4e88eee3fd',
+  'vits-piper-nl_NL-ronnie-medium-int8.tar.bz2': 'eb16022c9c8ee48b75dc833e8a8b04e08730929ea68cde9b67e2dc712f988978',
+  'vits-piper-fi_FI-harri-medium-int8.tar.bz2': 'b69b4c4465787dd4b9778d16b812ed7577a4051551cd87b88e0762309499c3c5',
+  'vits-piper-pl_PL-darkman-medium-int8.tar.bz2': '0ec47b7d591e48913da887ea7e81287f4ef621d9c5aa1848700d2d736ed3f99c',
+  'espeak-ng-1.0.2.tgz': '01ba93df87f0e8deefd01803a64f299a42b8ded400a5b6673b1ae226b90abc05',
 }
 
 /** No model file is anywhere near this big; a bigger answer is refused. */
@@ -190,22 +203,24 @@ export async function fetchArchive(
   name: string,
   root = cacheDir(),
   fetchImpl: typeof fetch = fetch,
-  digests: Record<string, string> = DIGESTS,
+  digests: Record<string, string> | undefined = DIGESTS,
+  /** The folder inside the archive, when it isn't named `name`. */
+  inside = name,
 ) {
   const models = join(root, 'models')
   const work = join(models, `${name}.download`)
   rmSync(work, { recursive: true, force: true })
   mkdirSync(work, { recursive: true })
   try {
-    await download(url, join(work, 'archive.tar.bz2'), digests[url.split('/').pop()!], fetchImpl)
+    await download(url, join(work, 'archive'), (digests ?? DIGESTS)[url.split('/').pop()!], fetchImpl)
     // Windows ships bsdtar; an older GNU tar earlier on PATH may not read bz2.
     const tar = process.platform === 'win32' ? join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'tar.exe') : 'tar'
-    const done = spawnSync(tar, ['-xjf', 'archive.tar.bz2'], { cwd: work, windowsHide: true })
+    const done = spawnSync(tar, ['-xf', 'archive'], { cwd: work, windowsHide: true })
     if (done.status !== 0) {
       throw new Error(`Could not unpack ${name}: ${done.stderr?.toString().trim() || done.error?.message}`)
     }
     rmSync(join(models, name), { recursive: true, force: true })
-    renameSync(join(work, name), join(models, name))
+    renameSync(join(work, inside), join(models, name))
   } finally {
     rmSync(work, { recursive: true, force: true })
   }

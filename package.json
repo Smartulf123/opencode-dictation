@@ -1,6 +1,6 @@
 {
   "name": "opencode-dictation",
-  "version": "0.3.3",
+  "version": "0.4.0",
   "description": "Voice dictation for the OpenCode CLI: click the mic or say \"Hey Open Code\", speak, and your words are typed into the prompt; replies can be read back. Runs locally and offline.",
   "keywords": [
     "opencode",
@@ -30,7 +30,8 @@
   "files": [
     "src",
     "README.md",
-    "LICENSE"
+    "LICENSE",
+    "voice-pack"
   ],
   "engines": {
     "opencode": ">=2.0.0"
@@ -45,6 +46,7 @@
   "dependencies": {
     "@opencode/plugin": "^2.2.5",
     "@picovoice/pvrecorder-node": "^1.2.9",
+    "franc": "6.2.0",
     "sherpa-onnx-node": "^2.0.4"
   },
   "peerDependencies": {

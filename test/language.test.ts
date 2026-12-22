@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test'
-import { guessLanguage } from '../src/core/language'
+import { dictationLanguage, guessLanguage } from '../src/core/language'
 import { speechCommands } from '../src/core/speaker'
 import { speechText } from '../src/core/summary'
 
@@ -8,6 +8,27 @@ describe('which language a reply is in', () => {
     expect(guessLanguage('I fixed the login bug and added two tests for the error cases.')).toBe('en')
     expect(guessLanguage('Done. Updated config.json and package.json.')).toBe('en')
     expect(guessLanguage('OK')).toBe('en')
+  })
+
+  test('short replies are told apart, with the prompt as a hint for Norwegian or Danish', () => {
+    expect(guessLanguage('Hovedstaden i Norge er Oslo.', { context: 'Svar på norsk: hva er hovedstaden i Norge?' })).toBe('no')
+    expect(guessLanguage('Ja, det stemmer.')).toBe('no')
+    expect(guessLanguage('Jeg har rettet fejlen i login, og alle tests består nu. Hvad vil du have mere?')).toBe('da')
+    expect(guessLanguage('Huvudstaden i Sverige är Stockholm.')).toBe('sv')
+    expect(guessLanguage('Korjasin kirjautumisen virheen, ja kaikki testit menevät nyt läpi.')).toBe('fi')
+    expect(guessLanguage('Naprawiłem błąd logowania i teraz wszystkie testy przechodzą.')).toBe('pl')
+  })
+
+  test('English full of code names stays English', () => {
+    const english = new Set(['the', 'use', 'effect', 'hook', 're', 'renders', 'because', 'deps', 'changes', 'memoize', 'handle', 'click', 'with', 'callback', 'sure', 'i', 'renamed', 'get', 'user', 'to', 'fetch', 'everywhere', 'all', 'tests', 'pass', 'now'])
+    const isEnglishWord = (w: string) => english.has(w)
+    expect(guessLanguage('The useEffect hook re-renders because deps changes; memoize handleClick with useCallback.', { isEnglishWord })).toBe('en')
+    expect(guessLanguage('Sure, I renamed getUser to fetchUser everywhere.', { isEnglishWord })).toBe('en')
+    expect(guessLanguage('All tests pass now.', { isEnglishWord })).toBe('en')
+  })
+
+  test('another script is no language we have a voice for', () => {
+    expect(guessLanguage('Столица России — Москва, это самый большой город.')).toBe('xx')
   })
 
   test('Spanish, French and German replies are recognised', () => {
@@ -37,5 +58,15 @@ describe('system voice for a language', () => {
   test('anything but a two-letter code is ignored, never put in a command', () => {
     const [[, args]] = speechCommands('win32', 0, "es'; calc; '") as [[string, string[]]]
     expect(args.at(-1)).not.toContain('calc')
+  })
+})
+
+describe('dictation language', () => {
+  test('English unless the language option says otherwise', () => {
+    expect(dictationLanguage(undefined)).toBe('en')
+    expect(dictationLanguage('')).toBe('en')
+    expect(dictationLanguage('no')).toBe('no')
+    expect(dictationLanguage(' ES ')).toBe('es')
+    expect(dictationLanguage('auto')).toBe('')
   })
 })
