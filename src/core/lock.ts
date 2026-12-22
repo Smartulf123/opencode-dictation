@@ -32,11 +32,25 @@ export function lockHolder(root = cacheDir()): number | undefined {
  * another running window; turning hands-free on by hand always takes it.
  */
 export function holdLock(options: { onlyIfFree?: boolean } = {}, root = cacheDir(), pid = process.pid): boolean {
-  const holder = lockHolder(root)
-  if (options.onlyIfFree && holder !== undefined && holder !== pid) return false
   mkdirSync(root, { recursive: true })
-  writeFileSync(lockPath(root), String(pid))
-  return true
+  if (!options.onlyIfFree) {
+    writeFileSync(lockPath(root), String(pid))
+    return true
+  }
+  // Create it only if nobody else has it: two windows starting at once can't both win.
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      writeFileSync(lockPath(root), String(pid), { flag: 'wx' })
+      return true
+    } catch {
+      const holder = lockHolder(root)
+      if (holder === pid) return true
+      if (holder !== undefined) return false
+      // Left by a window that has closed.
+      rmSync(lockPath(root), { force: true })
+    }
+  }
+  return false
 }
 
 export function releaseLock(root = cacheDir(), pid = process.pid): void {

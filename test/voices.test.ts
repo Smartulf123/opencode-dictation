@@ -87,3 +87,12 @@ describe('speech pieces', () => {
     expect(speechPieces(long).length).toBeGreaterThan(1)
   })
 })
+
+import { powershell } from '../src/core/speaker'
+
+describe('starting programs safely', () => {
+  test('PowerShell is run by its full path, not looked up on PATH', () => {
+    expect(powershell({ SystemRoot: 'C:\\Windows' }).replace(/\\/g, '/')).toBe('C:/Windows/System32/WindowsPowerShell/v1.0/powershell.exe')
+    expect(popupCommands('win32')[0]![0]).toContain('WindowsPowerShell')
+  })
+})

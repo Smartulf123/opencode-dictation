@@ -82,6 +82,7 @@ export class NeuralSpeaker implements Speaker {
 
   dispose(): void {
     this.stop()
+    this.player.dispose()
     this.worker?.terminate()
     this.worker = undefined
     this.ready = undefined

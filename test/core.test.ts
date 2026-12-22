@@ -59,12 +59,22 @@ describe('models', () => {
     }) as unknown as typeof fetch
     let last = 0
     expect(isModelReady('tiny', root)).toBe(false)
-    await ensureModel('tiny', done => (last = done), root, fakeFetch)
+    const sum = new Bun.CryptoHasher('sha256').update('model bytes').digest('hex')
+    const digests = Object.fromEntries(['tiny-encoder.int8.onnx', 'tiny-decoder.int8.onnx', 'tiny-tokens.txt', 'silero_vad.onnx'].map(f => [f, sum]))
+    await ensureModel('tiny', done => (last = done), root, fakeFetch, digests)
     expect(asked).toHaveLength(4)
     expect(last).toBeGreaterThan(0)
     expect(isModelReady('tiny', root)).toBe(true)
-    await ensureModel('tiny', () => {}, root, fakeFetch)
+    await ensureModel('tiny', () => {}, root, fakeFetch, digests)
     expect(asked).toHaveLength(4)
+  })
+
+  test('a download that does not match its checksum is thrown away', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'dictation-'))
+    const tampered = (async () => new Response('something else')) as unknown as typeof fetch
+    await expect(ensureModel('tiny', () => {}, root, tampered)).rejects.toThrow('checksum')
+    const dir = join(root, 'models', 'whisper-tiny')
+    expect(existsSync(dir) ? readdirSync(dir) : []).toEqual([])
   })
 
   test('leaves no half-written file when a download fails', async () => {

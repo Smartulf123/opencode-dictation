@@ -2,6 +2,7 @@
 // them. Models are downloaded once, on first use, into a cache folder that is
 // shared by every OpenCode project on the machine.
 import { spawnSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
 import { createWriteStream, existsSync, mkdirSync, renameSync, rmSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
@@ -14,6 +15,76 @@ export type ModelFiles = { encoder: string; decoder: string; tokens: string; vad
 
 const HF = 'https://huggingface.co/csukuangfj'
 const VAD_URL = 'https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/silero_vad.onnx'
+
+/**
+ * The SHA-256 of every file the plugin downloads, from the GitHub release
+ * and Hugging Face listings (or hashed from the published file where those
+ * show none). A download that doesn't match is thrown away, never used.
+ */
+export const DIGESTS: Record<string, string> = {
+  'tiny-encoder.int8.onnx': 'd24fb083ae3b1041fc24e97971d60e280c9342201fbb67b0ab428a8b4a51a434',
+  'tiny-decoder.int8.onnx': 'd2fece8dd42771f1df975c6c0445770d0c292bf7547c2cae04a6c0cc57540925',
+  'base-encoder.int8.onnx': '0b8fb1304b6109976038efff5ace81720e00386f3ff6b54ee8c75291ca0a1e11',
+  'base-decoder.int8.onnx': '9759d217388a01b3a4c7c15533201067b48ae819c4daafc8624e64b9409dc02d',
+  'small-encoder.int8.onnx': '4cbe7b22fa9026b843b60a68640c747de05bafb1a11b57edc0e66c232d9f33a9',
+  'small-decoder.int8.onnx': 'acad50b5c782696e91b55914cc5ab4f756f1532f76e22aa6fc615f39fb69a8ee',
+  'tiny-tokens.txt': 'b34b360dbb493e781e479794586d661700670d65564001f23024971d1f2fa126',
+  'base-tokens.txt': 'b34b360dbb493e781e479794586d661700670d65564001f23024971d1f2fa126',
+  'small-tokens.txt': 'b34b360dbb493e781e479794586d661700670d65564001f23024971d1f2fa126',
+  'silero_vad.onnx': '9e2449e1087496d8d4caba907f23e0bd3f78d91fa552479bb9c23ac09cbb1fd6',
+  'sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01.tar.bz2': 'f170013b4716e41b62b9bfd809687c207cef798ef9bc6534d524e17af9b6561a',
+  'kokoro-multi-lang-v1_1.tar.bz2': 'b78e1ac42b852e839cceaafbe88f66806bf5860992d1d7b9a3f2ad1198427aed',
+}
+
+/** No model file is anywhere near this big; a bigger answer is refused. */
+const MAX_DOWNLOAD = 600 * 1024 * 1024
+
+/**
+ * Downloads one URL to `dest` through a `.part` file, hashing it on the way.
+ * The file is kept only when its SHA-256 matches `sha256`.
+ */
+export async function download(
+  url: string,
+  dest: string,
+  sha256: string | undefined,
+  fetchImpl: typeof fetch = fetch,
+  onChunk: (bytes: number) => void = () => {},
+): Promise<void> {
+  if (!sha256) {
+    throw new Error(`No known checksum for ${url}; refusing to download it`)
+  }
+  mkdirSync(join(dest, '..'), { recursive: true })
+  const res = await fetchImpl(url)
+  if (!res.ok || !res.body) {
+    throw new Error(`Could not download ${url} (HTTP ${res.status})`)
+  }
+  const hash = createHash('sha256')
+  let size = 0
+  const check = new TransformStream<Uint8Array, Uint8Array>({
+    transform(chunk, ctrl) {
+      size += chunk.byteLength
+      if (size > MAX_DOWNLOAD) {
+        ctrl.error(new Error(`${url} is larger than any model should be`))
+        return
+      }
+      hash.update(chunk)
+      onChunk(chunk.byteLength)
+      ctrl.enqueue(chunk)
+    },
+  })
+  const part = `${dest}.part`
+  try {
+    await pipeline(Readable.fromWeb(res.body.pipeThrough(check) as never), createWriteStream(part))
+    const got = hash.digest('hex')
+    if (got !== sha256) {
+      throw new Error(`${url} did not match its expected checksum; it was not used`)
+    }
+    renameSync(part, dest)
+  } catch (error) {
+    rmSync(part, { force: true })
+    throw error
+  }
+}
 
 /** Rough download size in MB, shown before the first download. */
 export const MODEL_SIZE_MB: Record<ModelName, number> = { tiny: 100, base: 155, small: 360 }
@@ -71,6 +142,7 @@ export async function ensureModel(
   onProgress: Progress = () => {},
   root = cacheDir(),
   fetchImpl: typeof fetch = fetch,
+  digests: Record<string, string> = DIGESTS,
 ): Promise<ModelFiles> {
   const missing = downloadsFor(model, root).filter(d => !isPresent(d.path))
   if (missing.length === 0) {
@@ -79,26 +151,10 @@ export async function ensureModel(
   const total = MODEL_SIZE_MB[model] * 1024 * 1024
   let done = 0
   for (const { url, path } of missing) {
-    mkdirSync(join(path, '..'), { recursive: true })
-    const res = await fetchImpl(url)
-    if (!res.ok || !res.body) {
-      throw new Error(`Could not download ${url} (HTTP ${res.status})`)
-    }
-    const part = `${path}.part`
-    const counter = new TransformStream<Uint8Array, Uint8Array>({
-      transform(chunk, ctrl) {
-        done += chunk.byteLength
-        onProgress(Math.min(done, total), total)
-        ctrl.enqueue(chunk)
-      },
+    await download(url, path, digests[url.split('/').pop()!], fetchImpl, bytes => {
+      done += bytes
+      onProgress(Math.min(done, total), total)
     })
-    try {
-      await pipeline(Readable.fromWeb(res.body.pipeThrough(counter) as never), createWriteStream(part))
-      renameSync(part, path)
-    } catch (error) {
-      rmSync(part, { force: true })
-      throw error
-    }
   }
   onProgress(total, total)
   return modelFiles(model, root)
@@ -129,17 +185,19 @@ export function isWakeReady(root = cacheDir()): boolean {
  * folder into the models folder. The archive goes to a scratch folder first,
  * so a failed download never leaves half a model behind.
  */
-export async function fetchArchive(url: string, name: string, root = cacheDir(), fetchImpl: typeof fetch = fetch) {
+export async function fetchArchive(
+  url: string,
+  name: string,
+  root = cacheDir(),
+  fetchImpl: typeof fetch = fetch,
+  digests: Record<string, string> = DIGESTS,
+) {
   const models = join(root, 'models')
   const work = join(models, `${name}.download`)
   rmSync(work, { recursive: true, force: true })
   mkdirSync(work, { recursive: true })
   try {
-    const res = await fetchImpl(url)
-    if (!res.ok || !res.body) {
-      throw new Error(`Could not download ${url} (HTTP ${res.status})`)
-    }
-    await pipeline(Readable.fromWeb(res.body as never), createWriteStream(join(work, 'archive.tar.bz2')))
+    await download(url, join(work, 'archive.tar.bz2'), digests[url.split('/').pop()!], fetchImpl)
     // Windows ships bsdtar; an older GNU tar earlier on PATH may not read bz2.
     const tar = process.platform === 'win32' ? join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'tar.exe') : 'tar'
     const done = spawnSync(tar, ['-xjf', 'archive.tar.bz2'], { cwd: work, windowsHide: true })
@@ -151,28 +209,6 @@ export async function fetchArchive(url: string, name: string, root = cacheDir(),
   } finally {
     rmSync(work, { recursive: true, force: true })
   }
-}
-
-/** Downloads one plain file into the models folder, unless it is there. */
-export async function fetchFile(url: string, file: string, root = cacheDir(), fetchImpl: typeof fetch = fetch) {
-  const path = join(root, 'models', file)
-  if (isPresent(path)) {
-    return path
-  }
-  mkdirSync(join(root, 'models'), { recursive: true })
-  const res = await fetchImpl(url)
-  if (!res.ok || !res.body) {
-    throw new Error(`Could not download ${url} (HTTP ${res.status})`)
-  }
-  const part = `${path}.part`
-  try {
-    await pipeline(Readable.fromWeb(res.body as never), createWriteStream(part))
-    renameSync(part, path)
-  } catch (error) {
-    rmSync(part, { force: true })
-    throw error
-  }
-  return path
 }
 
 /** Downloads and unpacks the wake word model, once. */

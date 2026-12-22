@@ -2,9 +2,20 @@
 // download, and it reads numbers and file names properly.
 // Windows: System.Speech. macOS: say. Linux: spd-say or espeak-ng.
 import { spawn, type ChildProcess } from 'node:child_process'
-import { appendFileSync, rmSync, writeFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { appendFileSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
+
+/**
+ * Windows PowerShell by its full path, so a powershell.exe in the project
+ * folder or early on PATH is never run instead.
+ */
+export function powershell(env: Record<string, string | undefined> = process.env): string {
+  return join(env.SystemRoot ?? 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe')
+}
+
+/** Every program is started from the home folder, never the project folder. */
+export const SPAWN_CWD = homedir()
 
 export interface Speaker {
   /** Resolves when the text has been spoken (or stopped). */
@@ -21,7 +32,7 @@ export function speechCommands(platform: string, rate = 0): Command[] {
       '[Console]::InputEncoding=[Text.Encoding]::UTF8; Add-Type -AssemblyName System.Speech; ' +
       `$s=New-Object System.Speech.Synthesis.SpeechSynthesizer; $s.Rate=${Math.round(Math.max(-10, Math.min(10, rate)))}; ` +
       '$s.Speak([Console]::In.ReadToEnd())'
-    return [['powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script]]]
+    return [[powershell(), ['-NoProfile', '-NonInteractive', '-Command', script]]]
   }
   if (platform === 'darwin') {
     return [['say', ['-f', '-']]]
@@ -63,7 +74,7 @@ export class SystemSpeaker implements Speaker {
   /** False when the program is not installed. */
   private run(command: string, args: string[], text: string): Promise<boolean> {
     return new Promise(resolve => {
-      const child = spawn(command, args, { stdio: ['pipe', 'ignore', 'ignore'], windowsHide: true })
+      const child = spawn(command, args, { stdio: ['pipe', 'ignore', 'ignore'], windowsHide: true, cwd: SPAWN_CWD })
       this.child = child
       child.on('error', () => resolve(false))
       child.on('close', () => resolve(true))
@@ -124,6 +135,8 @@ let fileNumber = 0
 export class WavPlayer {
   private child?: ChildProcess
   private windows?: { child: ChildProcess; waiting: (() => void)[] }
+  /** A folder only this user can read, made on first use and removed on dispose. */
+  private dir?: string
 
   constructor(private readonly platform: string = process.platform) {}
 
@@ -132,8 +145,9 @@ export class WavPlayer {
       appendFileSync(process.env.OPENCODE_DICTATION_SPEAK_LOG, `[audio ${(samples.length / sampleRate).toFixed(1)}s]\n`)
       return
     }
-    const file = join(tmpdir(), `opencode-dictation-${process.pid}-${++fileNumber}.wav`)
-    writeFileSync(file, wavBytes(samples, sampleRate))
+    this.dir ??= mkdtempSync(join(tmpdir(), 'opencode-dictation-'))
+    const file = join(this.dir, `${++fileNumber}.wav`)
+    writeFileSync(file, wavBytes(samples, sampleRate), { flag: 'wx', mode: 0o600 })
     try {
       if (this.platform === 'win32') {
         await this.playOnWindows(file)
@@ -141,7 +155,7 @@ export class WavPlayer {
       }
       for (const [command, args] of playCommands(this.platform, file)) {
         const ran = await new Promise<boolean>(resolve => {
-          const child = spawn(command, args, { stdio: 'ignore', windowsHide: true })
+          const child = spawn(command, args, { stdio: 'ignore', windowsHide: true, cwd: SPAWN_CWD })
           this.child = child
           child.on('error', () => resolve(false))
           child.on('close', () => resolve(true))
@@ -159,9 +173,10 @@ export class WavPlayer {
 
   private playOnWindows(file: string): Promise<void> {
     if (!this.windows) {
-      const child = spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', WINDOWS_PLAYER], {
+      const child = spawn(powershell(), ['-NoProfile', '-NonInteractive', '-Command', WINDOWS_PLAYER], {
         stdio: ['pipe', 'pipe', 'ignore'],
         windowsHide: true,
+        cwd: SPAWN_CWD,
       })
       const player = { child, waiting: [] as (() => void)[] }
       let buffer = ''
@@ -198,6 +213,8 @@ export class WavPlayer {
 
   dispose(): void {
     this.stop()
+    if (this.dir) rmSync(this.dir, { recursive: true, force: true })
+    this.dir = undefined
   }
 }
 

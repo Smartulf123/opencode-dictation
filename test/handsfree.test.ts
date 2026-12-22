@@ -299,6 +299,13 @@ describe('one window listens', () => {
     expect(lockHolder(root)).toBeUndefined()
   })
 
+  test('two windows starting at once cannot both win', () => {
+    const root = mkdtempSync(join(tmpdir(), 'dictation-lock-'))
+    const first = holdLock({ onlyIfFree: true }, root, process.pid)
+    const second = holdLock({ onlyIfFree: true }, root, process.ppid)
+    expect([first, second]).toEqual([true, false])
+  })
+
   test('a lock left by a closed window is ignored', () => {
     const root = mkdtempSync(join(tmpdir(), 'dictation-lock-'))
     holdLock({}, root, 999999)

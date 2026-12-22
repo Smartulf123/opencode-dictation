@@ -9,7 +9,7 @@ import { Plugin } from '@opencode/plugin/tui'
 import { MicrophoneSource, WavFileSource, listMicrophones, type AudioSource } from './core/audio'
 import { createEngine, type Engine } from './core/engine'
 import { HandsFree, Quiet, voiceCommand, type Ending, type HandsFreeState } from './core/handsfree'
-import { holdLock, releaseLock } from './core/lock'
+import { holdLock, lockHolder, releaseLock } from './core/lock'
 import { NeuralSpeaker } from './core/neural-speaker'
 import { SystemSpeaker, WavPlayer, chimeSamples, type Speaker } from './core/speaker'
 import { VOICES, ensureVoice, isVoiceName, isVoiceReady, type VoiceName } from './core/voices'
@@ -153,13 +153,26 @@ export default Plugin.define({
     let ticker: ReturnType<typeof setInterval> | undefined
     let startedEmpty = false
 
+    /** Which screen the prompt belongs to: home or one session. */
+    const routeKey = () => {
+      const route = context.ui.router.current()
+      return route.type === 'session' ? `session:${route.sessionID}` : route.type
+    }
+    let dictationRoute = ''
+
     const endHandsFree = async (ending: Ending) => {
       clearInterval(ticker)
       quiet = undefined
       if (ending === 'send') {
-        // Saying "send it" or going quiet always sends, whatever Enter does.
-        await stop()
-        context.keymap.dispatch('prompt.submit')
+        // Saying "send it" or going quiet sends, whatever Enter does, but only
+        // into the same prompt on the same screen where the dictation began.
+        const leftOver = await stop()
+        const samePrompt = target && !target.isDestroyed && focusedEditor() === target && routeKey() === dictationRoute
+        if (samePrompt && !leftOver) {
+          context.keymap.dispatch('prompt.submit')
+        } else {
+          toast('Not sent: you moved away from the prompt while talking. Press Enter to send it.', 'warning')
+        }
       } else if (ending === 'cancel') {
         await session.cancel()
         if (startedEmpty && target && !target.isDestroyed && focusedEditor() === target && target.plainText) {
@@ -267,6 +280,7 @@ export default Plugin.define({
         handsFree.pause(true)
       }
       target = focusedEditor() ?? (lastEditor && !lastEditor.isDestroyed ? lastEditor : undefined)
+      dictationRoute = routeKey()
       inline = undefined
       held = ''
       showHint = settings.uses < HINT_USES
@@ -284,12 +298,15 @@ export default Plugin.define({
       }
     }
 
-    const stop = async () => {
+    /** Stops dictating; true when words were left unwritten (the prompt had lost focus). */
+    const stop = async (): Promise<boolean> => {
       await session.stop()
       if (held) {
         toast(`The prompt was not focused, so this was not typed: "${held}"`, 'warning')
         held = ''
+        return true
       }
+      return false
     }
 
     let showHint = true
@@ -443,6 +460,7 @@ export default Plugin.define({
     )
 
     let wakeWord: Promise<WakeWord> | undefined
+    let lockWatch: ReturnType<typeof setInterval> | undefined
     let turningOn = false
     /** Turns hands-free on or off; the choice is remembered for every session after. */
     const toggleHandsFree = async (turnOn = !handsFree.isOn, remember = true) => {
@@ -453,6 +471,7 @@ export default Plugin.define({
       }
       if (!turnOn) {
         if (handsFree.isOn) {
+          clearInterval(lockWatch)
           await handsFree.stop()
           releaseLock()
           toast('Hands-free is off')
@@ -481,6 +500,18 @@ export default Plugin.define({
         if (speakReplies) void prepareVoice()
         await handsFree.start(source(), await wakeWord)
         holdLock()
+        // If hands-free is turned on in another window, that one listens and this one stops.
+        clearInterval(lockWatch)
+        lockWatch = setInterval(() => {
+          const holder = lockHolder()
+          if (holder === undefined) {
+            holdLock({ onlyIfFree: true })
+          } else if (holder !== process.pid && handsFree.isOn) {
+            clearInterval(lockWatch)
+            void handsFree.stop()
+            toast('Hands-free moved to another OpenCode window.')
+          }
+        }, 3000)
         // When it comes back on by itself, the prompt bar says so; no toast.
         if (remember) toast(`Hands-free is on. Say "${wakeLabel}".`, 'success')
       } catch (error) {
@@ -504,7 +535,8 @@ export default Plugin.define({
     }
     const announce = (sessionID: string, title: string, text: () => Promise<string> | string, followUp = false) => {
       const speak = handsFree.isOn && speakReplies
-      followUp = followUp && followUpMs > 0
+      // A follow-up only for the session on screen, so an answer lands in the right prompt.
+      followUp = followUp && followUpMs > 0 && routeKey() === `session:${sessionID}`
       const popup = settings.popups !== false
       if ((!speak && !popup) || !isMine(sessionID)) {
         return
@@ -773,6 +805,7 @@ export default Plugin.define({
     return async () => {
       unsubscribe.forEach(stop => stop())
       clearInterval(ticker)
+      clearInterval(lockWatch)
       await handsFree.stop()
       releaseLock()
       chimePlayer.dispose()

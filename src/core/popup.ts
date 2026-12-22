@@ -5,6 +5,7 @@
 // line, so a reply can't run anything.
 import { spawn } from 'node:child_process'
 import { appendFileSync } from 'node:fs'
+import { SPAWN_CWD, powershell } from './speaker'
 
 type Command = [string, string[]]
 
@@ -29,7 +30,7 @@ const MAC_SCRIPT =
 
 export function popupCommands(platform: string): Command[] {
   if (platform === 'win32') {
-    return [['powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', WINDOWS_TOAST]]]
+    return [[powershell(), ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', WINDOWS_TOAST]]]
   }
   if (platform === 'darwin') {
     return [['osascript', ['-l', 'JavaScript', '-e', MAC_SCRIPT]]]
@@ -55,7 +56,7 @@ export function showPopup(title: string, message: string, platform: string = pro
   }
   const [command, args] = popupCommands(platform)[0]!
   return new Promise(resolve => {
-    const child = spawn(command, args, { stdio: ['pipe', 'ignore', 'ignore'], windowsHide: true })
+    const child = spawn(command, args, { stdio: ['pipe', 'ignore', 'ignore'], windowsHide: true, cwd: SPAWN_CWD })
     child.on('error', () => resolve(false))
     child.on('close', code => resolve(code === 0))
     child.stdin?.on('error', () => {})
