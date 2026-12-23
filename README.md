@@ -17,7 +17,7 @@ Speech is turned into text on your own computer with [Whisper](https://github.co
 
 ## Install
 
-Needs OpenCode 2.
+Needs OpenCode 2. **Works in the OpenCode CLI (the terminal) only.** The OpenCode desktop app doesn't load terminal plugins, so it won't start there.
 
 ```bash
 opencode plugin add opencode-dictation
